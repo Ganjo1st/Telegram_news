@@ -22,7 +22,7 @@ FIX-набор:
   - FIX: Отсев коротких абзацев-атрибуций соцсетей (— @handle + дата).
   - FIX: Global Research — curl_cffi (если установлен) + фолбэк на requests.
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
-  - FIX: RT — принудительный перевод даже если результат не содержит кириллицы.
+  - FIX: RT — принудительный перевод с проверкой, что результат отличается от исходника.
 """
 import os
 import re
@@ -745,6 +745,21 @@ def is_bad_title(title: str) -> bool:
 
 
 # ========== ПЕРЕВОДЧИКИ ==========
+def _is_meaningful_translation(original: str, translated: str) -> bool:
+    """Проверяет, что перевод действительно отличается от исходника."""
+    if not translated or not translated.strip():
+        return False
+    # Если перевод идентичен исходнику (с точностью до пробелов) — это не перевод
+    if re.sub(r'\s+', ' ', translated.strip().lower()) == \
+       re.sub(r'\s+', ' ', original.strip().lower()):
+        return False
+    # Если в переводе есть кириллица — это точно перевод
+    if re.search('[а-яА-Я]', translated):
+        return True
+    # Если кириллицы нет, но текст отличается — принимаем (для force_ru)
+    return True
+
+
 def translate_google(text: str, force_ru: bool = False) -> str:
     try:
         url = "https://translate.googleapis.com/translate_a/single"
@@ -755,7 +770,11 @@ def translate_google(text: str, force_ru: bool = False) -> str:
             if data and len(data) > 0:
                 result = ''.join(item[0] for item in data[0] if item and len(item) > 0)
                 if result:
-                    if force_ru or re.search('[а-яА-Я]', result):
+                    if force_ru:
+                        # Для force_ru принимаем любой результат, кроме идентичного
+                        if _is_meaningful_translation(text, result):
+                            return result
+                    elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
         logger.warning(f"Google ошибка: {e}")
@@ -774,7 +793,10 @@ def translate_mymemory(text: str, force_ru: bool = False) -> str:
             if data and 'responseData' in data and 'translatedText' in data['responseData']:
                 result = data['responseData']['translatedText']
                 if result:
-                    if force_ru or re.search('[а-яА-Я]', result):
+                    if force_ru:
+                        if _is_meaningful_translation(text, result):
+                            return result
+                    elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
         logger.warning(f"MyMemory ошибка: {e}")
@@ -790,7 +812,10 @@ def translate_lingva(text: str, force_ru: bool = False) -> str:
             if data and 'translation' in data:
                 result = data['translation']
                 if result:
-                    if force_ru or re.search('[а-яА-Я]', result):
+                    if force_ru:
+                        if _is_meaningful_translation(text, result):
+                            return result
+                    elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
         logger.warning(f"Lingva ошибка: {e}")
@@ -1319,8 +1344,7 @@ class NewsBot:
             logger.info(f"  ✂️ Заголовок: {len(title_en)} → {len(title_short)} символов")
             logger.info(f"  ✂️ Контент: {len(content_en)} → {len(content_short)} символов")
 
-            # FIX: для RT — force=True (переводить даже при кириллице) и
-            # force_ru=True (принимать результат без кириллицы)
+            # FIX: для RT — force=True и force_ru=True
             is_rt = (source_name == 'RT')
 
             title_ru = await loop.run_in_executor(
