@@ -20,7 +20,8 @@ FIX-набор:
   - FIX: Отсеивание биографий авторов по именам (без отбрасывания всей статьи).
   - FIX: RT — принудительный перевод тела даже при кириллических вкраплениях (НАТО, США).
   - FIX: Отсев коротких абзацев-атрибуций соцсетей (— @handle + дата).
-  - FIX: Global Research — curl_cffi (если установлен) + фолбэк на requests.
+  - FIX: Global Research — curl_cffi с проверкой установки + fallback на requests.
+  - FIX: Substack (michelchossudovsky.substack.com) — используем публичный API вместо парсинга HTML.
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
   - FIX: RT — принудительный перевод с проверкой, что результат отличается от исходника.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
@@ -36,7 +37,7 @@ import logging
 import random
 from datetime import datetime, timedelta
 from io import BytesIO
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from html import unescape as unescape_html
 
 import requests
@@ -45,7 +46,7 @@ from bs4 import BeautifulSoup
 from telegram import Bot
 from telegram.error import TelegramError
 
-# FIX: curl_cffi только для Global Research (обход Cloudflare)
+# FIX: curl_cffi только для Global Research (обход Cloudflare TLS-фингерпринта)
 try:
     from curl_cffi import requests as curl_requests
     _HAS_CURL_CFFI = True
@@ -284,7 +285,7 @@ def fetch_url(url: str, timeout: int = None, source_name: str = ''):
                 try:
                     response = curl_requests.get(
                         url, headers=headers, timeout=timeout,
-                        impersonate="chrome",
+                        impersonate="chrome124",
                     )
                     response.raise_for_status()
                     return response
@@ -301,6 +302,64 @@ def fetch_url(url: str, timeout: int = None, source_name: str = ''):
         return response
     except Exception as e:
         logger.error(f"Ошибка запроса {url}: {e}")
+        return None
+
+
+def fetch_substack_post(url: str):
+    """
+    FIX: Substack защищён Cloudflare, но имеет публичный API.
+    Получаем пост по слагу из URL через /api/v1/posts/{slug}.
+    """
+    try:
+        parsed = urlparse(url)
+        if 'substack.com' not in parsed.netloc:
+            return None
+        # Извлекаем слаг из /p/{slug}
+        parts = parsed.path.strip('/').split('/')
+        if len(parts) < 2 or parts[0] != 'p':
+            return None
+        slug = parts[1]
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        api_url = f"{base}/api/v1/posts/{slug}"
+        
+        logger.info(f"Substack API: {api_url}")
+        resp = requests.get(api_url, headers={'User-Agent': UA}, timeout=15)
+        if resp.status_code != 200:
+            logger.warning(f"Substack API вернул {resp.status_code}")
+            return None
+        data = resp.json()
+        # API возвращает HTML в поле body_html
+        body_html = data.get('body_html', '')
+        if not body_html:
+            return None
+        soup = BeautifulSoup(body_html, 'html.parser')
+        # Удаляем скрипты/стили
+        for tag in soup.find_all(['script', 'style', 'iframe']):
+            tag.decompose()
+        paragraphs = []
+        for p in soup.find_all('p'):
+            text = p.get_text(strip=True)
+            if len(text) > 40 and not text.startswith('Read more'):
+                paragraphs.append(text)
+        content = '\n\n'.join(paragraphs[:20])
+        content = unescape_html(content)
+        content = remove_junk_paragraphs(content)
+        content = balance_brackets(content)
+        
+        # Картинка из API
+        image_url = data.get('cover_image') or data.get('social_image')
+        
+        if len(content) < 150:
+            return None
+        return {
+            'content': content,
+            'image': image_url,
+            'source': 'Global Research',
+            'url': url,
+            'image_candidates': [],
+        }
+    except Exception as e:
+        logger.error(f"Substack API ошибка: {e}")
         return None
 
 
@@ -747,7 +806,6 @@ def is_bad_title(title: str) -> bool:
 
 # ========== ПЕРЕВОДЧИКИ ==========
 def _is_meaningful_translation(original: str, translated: str) -> bool:
-    """Проверяет, что перевод действительно отличается от исходника."""
     if not translated or not translated.strip():
         return False
     if re.sub(r'\s+', ' ', translated.strip().lower()) == \
@@ -1126,10 +1184,15 @@ class NewsBot:
     # ========== ПАРСИНГ СТАТЬИ ==========
     def _parse_article(self, url: str, source_name: str):
         try:
+            # FIX: Substack — используем API, а не парсинг HTML
+            if 'substack.com' in url:
+                logger.info(f"⏭️ {source_name}: Substack — используем API")
+                return fetch_substack_post(url)
+            
             response = fetch_url(url, source_name=source_name)
             if not response:
                 return None
-            if 'substack.com' in url or 'asia-pacificresearch.com' in url:
+            if 'asia-pacificresearch.com' in url:
                 logger.warning(f"⏭️ {source_name}: статья пропущена (403)")
                 return None
             soup = BeautifulSoup(response.text, 'html.parser')
