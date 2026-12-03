@@ -23,6 +23,7 @@ FIX-набор:
   - FIX: Global Research — curl_cffi (если установлен) + фолбэк на requests.
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
   - FIX: RT — принудительный перевод с проверкой, что результат отличается от исходника.
+  - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
 """
 import os
 import re
@@ -749,14 +750,11 @@ def _is_meaningful_translation(original: str, translated: str) -> bool:
     """Проверяет, что перевод действительно отличается от исходника."""
     if not translated or not translated.strip():
         return False
-    # Если перевод идентичен исходнику (с точностью до пробелов) — это не перевод
     if re.sub(r'\s+', ' ', translated.strip().lower()) == \
        re.sub(r'\s+', ' ', original.strip().lower()):
         return False
-    # Если в переводе есть кириллица — это точно перевод
     if re.search('[а-яА-Я]', translated):
         return True
-    # Если кириллицы нет, но текст отличается — принимаем (для force_ru)
     return True
 
 
@@ -771,7 +769,6 @@ def translate_google(text: str, force_ru: bool = False) -> str:
                 result = ''.join(item[0] for item in data[0] if item and len(item) > 0)
                 if result:
                     if force_ru:
-                        # Для force_ru принимаем любой результат, кроме идентичного
                         if _is_meaningful_translation(text, result):
                             return result
                     elif re.search('[а-яА-Я]', result):
@@ -1344,11 +1341,13 @@ class NewsBot:
             logger.info(f"  ✂️ Заголовок: {len(title_en)} → {len(title_short)} символов")
             logger.info(f"  ✂️ Контент: {len(content_en)} → {len(content_short)} символов")
 
-            # FIX: для RT — force=True и force_ru=True
-            is_rt = (source_name == 'RT')
+            # FIX: RT и ZeroHedge — принудительный перевод (force=True),
+            # но force_ru только для RT (принимать результат без кириллицы).
+            needs_force = source_name in ('RT', 'ZeroHedge')
+            needs_force_ru = (source_name == 'RT')
 
             title_ru = await loop.run_in_executor(
-                None, translate_text, title_short, is_rt, is_rt)
+                None, translate_text, title_short, needs_force, needs_force_ru)
             title_ru = unescape_html(title_ru)
             title_ru = postprocess_translation(title_ru)
             title_ru = clean_title(title_ru) or title_ru or title_short
@@ -1356,7 +1355,7 @@ class NewsBot:
             if is_bad_title(title_ru):
                 logger.warning("⚠️ Заголовок смешанный, повторный перевод...")
                 title_retry = await loop.run_in_executor(
-                    None, translate_text, title_short, is_rt, is_rt)
+                    None, translate_text, title_short, needs_force, needs_force_ru)
                 title_retry = unescape_html(title_retry)
                 title_retry = postprocess_translation(title_retry)
                 title_retry = clean_title(title_retry)
@@ -1365,7 +1364,7 @@ class NewsBot:
                     logger.info("✅ Повторный перевод удался")
 
             content_ru = await loop.run_in_executor(
-                None, translate_text, content_short, is_rt, is_rt)
+                None, translate_text, content_short, needs_force, needs_force_ru)
             content_ru = unescape_html(content_ru)
             content_ru = postprocess_translation(content_ru)
             content_ru = content_ru or content_short
