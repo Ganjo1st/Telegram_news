@@ -23,7 +23,7 @@ FIX-набор:
   - FIX: Global Research — curl_cffi с проверкой установки + fallback на requests.
   - FIX: Substack (michelchossudovsky.substack.com) — используем публичный API вместо парсинга HTML.
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
-  - FIX: RT — принудительный перевод с проверкой, что результат отличается от исходника.
+  - FIX: RT — принимать любой непустой неидентичный результат перевода.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
 """
 import os
@@ -806,13 +806,12 @@ def is_bad_title(title: str) -> bool:
 
 # ========== ПЕРЕВОДЧИКИ ==========
 def _is_meaningful_translation(original: str, translated: str) -> bool:
+    """Проверяет, что перевод действительно отличается от исходника."""
     if not translated or not translated.strip():
         return False
     if re.sub(r'\s+', ' ', translated.strip().lower()) == \
        re.sub(r'\s+', ' ', original.strip().lower()):
         return False
-    if re.search('[а-яА-Я]', translated):
-        return True
     return True
 
 
