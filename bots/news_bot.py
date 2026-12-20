@@ -25,6 +25,8 @@ FIX-набор:
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
   - FIX: RT — принимать любой непустой неидентичный результат перевода.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
+  - FIX: RT — хирургическая правка: перевод тела ВСЕГДА, даже если в тексте есть кириллица;
+         force_ru=True для RT, чтобы принимать результат без кириллицы.
 """
 import os
 import re
@@ -321,7 +323,7 @@ def fetch_substack_post(url: str):
         slug = parts[1]
         base = f"{parsed.scheme}://{parsed.netloc}"
         api_url = f"{base}/api/v1/posts/{slug}"
-        
+
         logger.info(f"Substack API: {api_url}")
         resp = requests.get(api_url, headers={'User-Agent': UA}, timeout=15)
         if resp.status_code != 200:
@@ -345,10 +347,10 @@ def fetch_substack_post(url: str):
         content = unescape_html(content)
         content = remove_junk_paragraphs(content)
         content = balance_brackets(content)
-        
+
         # Картинка из API
         image_url = data.get('cover_image') or data.get('social_image')
-        
+
         if len(content) < 150:
             return None
         return {
@@ -566,7 +568,7 @@ def collect_image_candidates_generic(soup, base_url: str) -> list:
             meta = soup.find('meta', attrs={attr: meta_name})
             if meta and meta.get('content'):
                 candidates.append(meta['content'])
-                
+
     article = soup.find('article')
     if article:
         for img in article.find_all('img', src=True):
@@ -632,7 +634,7 @@ def extract_zh_image_from_json(soup) -> str:
                 return node['teaserImageUrl']
     except Exception:
         pass
-    
+
     return None
 
 
@@ -1120,7 +1122,7 @@ class NewsBot:
                              title, re.IGNORECASE):
                     logger.info(f"⏭️ {source_name}: пропущены избранные статьи '{title[:50]}...'")
                     continue
-                
+
                 video_pattern = r'(\bvideo\b|\bвидео\b|\bwatch\b|\bсмотрите\b|\bсмотреть\b|\bwitness\b|\bтрансляция\b|\bstream\b|\(\s*видео\s*\)|\[\s*видео\s*\]|\(\s*video\s*\)|\[\s*video\s*\])'
                 if re.search(video_pattern, title, re.IGNORECASE):
                     logger.info(f"⏭️ {source_name}: пропущено видео/смотрите '{title[:50]}...'")
@@ -1187,7 +1189,7 @@ class NewsBot:
             if 'substack.com' in url:
                 logger.info(f"⏭️ {source_name}: Substack — используем API")
                 return fetch_substack_post(url)
-            
+
             response = fetch_url(url, source_name=source_name)
             if not response:
                 return None
@@ -1203,7 +1205,7 @@ class NewsBot:
                 zh_json_image = extract_zh_image_from_json(soup)
                 if zh_json_image and zh_json_image not in zh_candidates:
                     zh_candidates.insert(0, zh_json_image)
-                
+
                 image_url = zh_candidates[0] if zh_candidates else None
                 if zh_candidates:
                     logger.info(f"ZeroHedge: собрано {len(zh_candidates)} кандидатов картинок")
@@ -1251,7 +1253,7 @@ class NewsBot:
                         continue
                     if re.search(r'(Лукас Лейрос|Lucas Leiroz|Leiroz de Almeida)', text, re.IGNORECASE):
                         continue
-                    
+
                     if len(text) > 40:
                         if not text.startswith('Read more') and not text.startswith('Share this'):
                             content_parts.append(text)
@@ -1275,7 +1277,7 @@ class NewsBot:
                         continue
                     if re.search(r'(Лукас Лейрос|Lucas Leiroz|Leiroz de Almeida)', text, re.IGNORECASE):
                         continue
-                    
+
                     if len(text) > 40 and not text.startswith('Read more'):
                         if not re.search(r'(menu|nav|copyright|all rights reserved)',
                                          text, re.IGNORECASE):
@@ -1404,7 +1406,7 @@ class NewsBot:
             logger.info(f"  ✂️ Контент: {len(content_en)} → {len(content_short)} символов")
 
             # FIX: RT и ZeroHedge — принудительный перевод (force=True),
-            # но force_ru только для RT (принимать результат без кириллицы).
+            # force_ru только для RT (принимать результат без кириллицы).
             needs_force = source_name in ('RT', 'ZeroHedge')
             needs_force_ru = (source_name == 'RT')
 
