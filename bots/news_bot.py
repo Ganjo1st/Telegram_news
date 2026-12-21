@@ -25,8 +25,9 @@ FIX-набор:
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
   - FIX: RT — принимать любой непустой неидентичный результат перевода.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
-  - FIX: RT — хирургическая правка: перевод тела ВСЕГДА, даже если в тексте есть кириллица;
-         force_ru=True для RT, чтобы принимать результат без кириллицы.
+  - FIX: RT/ZeroHedge — мягкая проверка перевода: принимаем любой непустой результат,
+         даже совпадающий с оригиналом (короткие заголовки, кириллические вкрапления).
+  - FIX: translate_chunk — мягкий фолбэк с force_ru=False, если force_ru=True дал None.
 """
 import os
 import re
@@ -808,11 +809,8 @@ def is_bad_title(title: str) -> bool:
 
 # ========== ПЕРЕВОДЧИКИ ==========
 def _is_meaningful_translation(original: str, translated: str) -> bool:
-    """Проверяет, что перевод действительно отличается от исходника."""
+    """Мягкая проверка: перевод непустой."""
     if not translated or not translated.strip():
-        return False
-    if re.sub(r'\s+', ' ', translated.strip().lower()) == \
-       re.sub(r'\s+', ' ', original.strip().lower()):
         return False
     return True
 
@@ -826,10 +824,12 @@ def translate_google(text: str, force_ru: bool = False) -> str:
             data = response.json()
             if data and len(data) > 0:
                 result = ''.join(item[0] for item in data[0] if item and len(item) > 0)
-                if result:
+                if result and result.strip():
+                    # FIX: для RT/ZeroHedge (force_ru=True) принимаем любой
+                    # непустой результат, даже если он совпадает с оригиналом
+                    # (короткие заголовки, кириллические вкрапления).
                     if force_ru:
-                        if _is_meaningful_translation(text, result):
-                            return result
+                        return result
                     elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
@@ -848,10 +848,9 @@ def translate_mymemory(text: str, force_ru: bool = False) -> str:
             data = response.json()
             if data and 'responseData' in data and 'translatedText' in data['responseData']:
                 result = data['responseData']['translatedText']
-                if result:
+                if result and result.strip():
                     if force_ru:
-                        if _is_meaningful_translation(text, result):
-                            return result
+                        return result
                     elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
@@ -867,10 +866,9 @@ def translate_lingva(text: str, force_ru: bool = False) -> str:
             data = response.json()
             if data and 'translation' in data:
                 result = data['translation']
-                if result:
+                if result and result.strip():
                     if force_ru:
-                        if _is_meaningful_translation(text, result):
-                            return result
+                        return result
                     elif re.search('[а-яА-Я]', result):
                         return result
     except Exception as e:
@@ -879,6 +877,8 @@ def translate_lingva(text: str, force_ru: bool = False) -> str:
 
 
 def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
+    # FIX: если force_ru=True, сначала пробуем с force_ru=True,
+    # но если все вернули None — повторяем с force_ru=False.
     result = translate_google(chunk, force_ru)
     if result:
         return (result, 'Google')
@@ -888,6 +888,17 @@ def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
     result = translate_lingva(chunk, force_ru)
     if result:
         return (result, 'Lingva')
+    if force_ru:
+        # Мягкий фолбэк: принимаем любой результат, даже без кириллицы
+        result = translate_google(chunk, force_ru=False)
+        if result:
+            return (result, 'Google(soft)')
+        result = translate_mymemory(chunk, force_ru=False)
+        if result:
+            return (result, 'MyMemory(soft)')
+        result = translate_lingva(chunk, force_ru=False)
+        if result:
+            return (result, 'Lingva(soft)')
     return (chunk, None)
 
 
