@@ -25,9 +25,9 @@ FIX-набор:
   - FIX: Двойная проверка дедупликации перед публикацией (защита от гонок).
   - FIX: RT — принимать любой непустой неидентичный результат перевода.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
-  - FIX: RT/ZeroHedge — мягкая проверка перевода: принимаем любой непустой результат,
-         даже совпадающий с оригиналом (короткие заголовки, кириллические вкрапления).
-  - FIX: translate_chunk — мягкий фолбэк с force_ru=False, если force_ru=True дал None.
+  - FIX: RT/ZeroHedge — мягкая проверка перевода: принимаем любой непустой результат.
+  - FIX: RT/ZeroHedge — принудительное разбиение тела на фрагменты ≤450 символов
+         (MyMemory лимит 500, Google стабильно работает на коротких запросах).
 """
 import os
 import re
@@ -97,6 +97,8 @@ TIMEZONE_OFFSET = int(os.environ.get('TIMEZONE_OFFSET', '0'))
 TEST_MODE = os.environ.get('TEST_MODE', '').lower() in ('1', 'true', 'yes')
 
 TRANSLATE_CHUNK_SIZE = 4500
+# FIX: размер фрагмента для RT/ZeroHedge (MyMemory лимит 500)
+SMALL_TRANSLATE_CHUNK = 450
 IS_MANUAL_RUN = os.environ.get('MANUAL_RUN', '').lower() in ('1', 'true', 'yes')
 
 FALLBACK_IMAGE_URL = os.environ.get(
@@ -283,7 +285,6 @@ def fetch_url(url: str, timeout: int = None, source_name: str = ''):
     try:
         headers = {'User-Agent': UA}
         if source_name == 'Global Research':
-            # FIX: curl_cffi для обхода Cloudflare (если установлен)
             if _HAS_CURL_CFFI and curl_requests is not None:
                 try:
                     response = curl_requests.get(
@@ -295,7 +296,6 @@ def fetch_url(url: str, timeout: int = None, source_name: str = ''):
                 except Exception as e:
                     logger.warning(f"curl_cffi не сработал для GR: {e}, "
                                    f"пробуем requests")
-            # Фолбэк на requests с Referer/Accept-Language
             headers['Referer'] = 'https://www.globalresearch.ca/'
             headers['Accept-Language'] = 'en-US,en;q=0.9'
             headers['Accept'] = ('text/html,application/xhtml+xml,'
@@ -309,15 +309,10 @@ def fetch_url(url: str, timeout: int = None, source_name: str = ''):
 
 
 def fetch_substack_post(url: str):
-    """
-    FIX: Substack защищён Cloudflare, но имеет публичный API.
-    Получаем пост по слагу из URL через /api/v1/posts/{slug}.
-    """
     try:
         parsed = urlparse(url)
         if 'substack.com' not in parsed.netloc:
             return None
-        # Извлекаем слаг из /p/{slug}
         parts = parsed.path.strip('/').split('/')
         if len(parts) < 2 or parts[0] != 'p':
             return None
@@ -331,12 +326,10 @@ def fetch_substack_post(url: str):
             logger.warning(f"Substack API вернул {resp.status_code}")
             return None
         data = resp.json()
-        # API возвращает HTML в поле body_html
         body_html = data.get('body_html', '')
         if not body_html:
             return None
         soup = BeautifulSoup(body_html, 'html.parser')
-        # Удаляем скрипты/стили
         for tag in soup.find_all(['script', 'style', 'iframe']):
             tag.decompose()
         paragraphs = []
@@ -349,7 +342,6 @@ def fetch_substack_post(url: str):
         content = remove_junk_paragraphs(content)
         content = balance_brackets(content)
 
-        # Картинка из API
         image_url = data.get('cover_image') or data.get('social_image')
 
         if len(content) < 150:
@@ -825,9 +817,6 @@ def translate_google(text: str, force_ru: bool = False) -> str:
             if data and len(data) > 0:
                 result = ''.join(item[0] for item in data[0] if item and len(item) > 0)
                 if result and result.strip():
-                    # FIX: для RT/ZeroHedge (force_ru=True) принимаем любой
-                    # непустой результат, даже если он совпадает с оригиналом
-                    # (короткие заголовки, кириллические вкрапления).
                     if force_ru:
                         return result
                     elif re.search('[а-яА-Я]', result):
@@ -877,8 +866,6 @@ def translate_lingva(text: str, force_ru: bool = False) -> str:
 
 
 def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
-    # FIX: если force_ru=True, сначала пробуем с force_ru=True,
-    # но если все вернули None — повторяем с force_ru=False.
     result = translate_google(chunk, force_ru)
     if result:
         return (result, 'Google')
@@ -889,7 +876,6 @@ def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
     if result:
         return (result, 'Lingva')
     if force_ru:
-        # Мягкий фолбэк: принимаем любой результат, даже без кириллицы
         result = translate_google(chunk, force_ru=False)
         if result:
             return (result, 'Google(soft)')
@@ -935,26 +921,32 @@ def split_into_chunks(text: str, max_chunk: int = TRANSLATE_CHUNK_SIZE) -> list:
     return chunks
 
 
-def translate_text(text: str, force: bool = False, force_ru: bool = False) -> str:
+def translate_text(text: str, force: bool = False, force_ru: bool = False,
+                   force_small_chunks: bool = False) -> str:
     if not text or len(text) < 3:
         return text
     if not force and re.search('[а-яА-Я]', text):
         return text
-    chunks = split_into_chunks(text, max_chunk=TRANSLATE_CHUNK_SIZE)
-    logger.info(f"  🔪 Разбито на {len(chunks)} кусков")
+    chunk_size = SMALL_TRANSLATE_CHUNK if force_small_chunks else TRANSLATE_CHUNK_SIZE
+    chunks = split_into_chunks(text, max_chunk=chunk_size)
+    logger.info(f"  🔪 Разбито на {len(chunks)} кусков (chunk_size={chunk_size})")
     translated_parts = []
     method_stats = {}
+    failed_chunks = 0
     for i, chunk in enumerate(chunks):
         result, method = translate_chunk(chunk, force_ru)
         if method:
             method_stats[method] = method_stats.get(method, 0) + 1
             translated_parts.append(result)
         else:
+            failed_chunks += 1
             logger.warning(f"  ⚠️ Кусок {i+1}/{len(chunks)} не переведён ({len(chunk)} символов)")
             translated_parts.append(chunk)
     if method_stats:
         stats_str = ', '.join(f"{k}: {v}" for k, v in method_stats.items())
         logger.info(f"  ✅ Методы перевода: {stats_str}")
+    if failed_chunks:
+        logger.warning(f"  ⚠️ Не переведено кусков: {failed_chunks}/{len(chunks)}")
     return ' '.join(translated_parts)
 
 
@@ -1196,7 +1188,6 @@ class NewsBot:
     # ========== ПАРСИНГ СТАТЬИ ==========
     def _parse_article(self, url: str, source_name: str):
         try:
-            # FIX: Substack — используем API, а не парсинг HTML
             if 'substack.com' in url:
                 logger.info(f"⏭️ {source_name}: Substack — используем API")
                 return fetch_substack_post(url)
@@ -1416,13 +1407,14 @@ class NewsBot:
             logger.info(f"  ✂️ Заголовок: {len(title_en)} → {len(title_short)} символов")
             logger.info(f"  ✂️ Контент: {len(content_en)} → {len(content_short)} символов")
 
-            # FIX: RT и ZeroHedge — принудительный перевод (force=True),
-            # force_ru только для RT (принимать результат без кириллицы).
             needs_force = source_name in ('RT', 'ZeroHedge')
             needs_force_ru = (source_name == 'RT')
+            # FIX: для RT/ZeroHedge — принудительно мелкие фрагменты
+            needs_small_chunks = source_name in ('RT', 'ZeroHedge')
 
             title_ru = await loop.run_in_executor(
-                None, translate_text, title_short, needs_force, needs_force_ru)
+                None, translate_text, title_short, needs_force, needs_force_ru,
+                needs_small_chunks)
             title_ru = unescape_html(title_ru)
             title_ru = postprocess_translation(title_ru)
             title_ru = clean_title(title_ru) or title_ru or title_short
@@ -1430,7 +1422,8 @@ class NewsBot:
             if is_bad_title(title_ru):
                 logger.warning("⚠️ Заголовок смешанный, повторный перевод...")
                 title_retry = await loop.run_in_executor(
-                    None, translate_text, title_short, needs_force, needs_force_ru)
+                    None, translate_text, title_short, needs_force, needs_force_ru,
+                    needs_small_chunks)
                 title_retry = unescape_html(title_retry)
                 title_retry = postprocess_translation(title_retry)
                 title_retry = clean_title(title_retry)
@@ -1439,7 +1432,8 @@ class NewsBot:
                     logger.info("✅ Повторный перевод удался")
 
             content_ru = await loop.run_in_executor(
-                None, translate_text, content_short, needs_force, needs_force_ru)
+                None, translate_text, content_short, needs_force, needs_force_ru,
+                needs_small_chunks)
             content_ru = unescape_html(content_ru)
             content_ru = postprocess_translation(content_ru)
             content_ru = content_ru or content_short
