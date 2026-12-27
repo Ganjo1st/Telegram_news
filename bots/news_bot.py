@@ -26,8 +26,12 @@ FIX-набор:
   - FIX: RT — принимать любой непустой неидентичный результат перевода.
   - FIX: ZeroHedge — принудительный перевод тела при кириллических вкраплениях.
   - FIX: RT/ZeroHedge — мягкая проверка перевода: принимаем любой непустой результат.
-  - FIX: RT/ZeroHedge — принудительное разбиение тела на фрагменты ≤450 символов
-         (MyMemory лимит 500, Google стабильно работает на коротких запросах).
+  - FIX: RT/ZeroHedge — принудительное разбиение тела на фрагменты ≤450 символов.
+  - FIX: Google client=gtx → client=at (gtx заблокирован, возвращает 429).
+  - FIX: Удалён Lingva (проект мёртв, публичный экземпляр не работает).
+  - FIX: Добавлены Bing Translator, DeepL-free, Reverso как резервные переводчики.
+  - FIX: Цепочка переводчиков: Google(at) → Bing → DeepL-free → Reverso → MyMemory.
+  - FIX: Мягкий фолбэк для force_ru — повторный проход по всем переводчикам с force_ru=False.
 """
 import os
 import re
@@ -97,7 +101,7 @@ TIMEZONE_OFFSET = int(os.environ.get('TIMEZONE_OFFSET', '0'))
 TEST_MODE = os.environ.get('TEST_MODE', '').lower() in ('1', 'true', 'yes')
 
 TRANSLATE_CHUNK_SIZE = 4500
-# FIX: размер фрагмента для RT/ZeroHedge (MyMemory лимит 500)
+# FIX: размер фрагмента для RT/ZeroHedge (MyMemory лимит 500, Bing 1000, DeepL 1500)
 SMALL_TRANSLATE_CHUNK = 450
 IS_MANUAL_RUN = os.environ.get('MANUAL_RUN', '').lower() in ('1', 'true', 'yes')
 
@@ -810,7 +814,8 @@ def _is_meaningful_translation(original: str, translated: str) -> bool:
 def translate_google(text: str, force_ru: bool = False) -> str:
     try:
         url = "https://translate.googleapis.com/translate_a/single"
-        params = {'client': 'gtx', 'sl': 'en', 'tl': 'ru', 'dt': 't', 'q': text}
+        # FIX: client=gtx заблокирован (429), используем client=at
+        params = {'client': 'at', 'sl': 'en', 'tl': 'ru', 'dt': 't', 'q': text}
         response = requests.get(url, params=params, timeout=15)
         if response.status_code == 200:
             data = response.json()
@@ -823,6 +828,99 @@ def translate_google(text: str, force_ru: bool = False) -> str:
                         return result
     except Exception as e:
         logger.warning(f"Google ошибка: {e}")
+    return None
+
+
+def translate_bing(text: str, force_ru: bool = False) -> str:
+    if len(text) > 1000:
+        return None
+    try:
+        url = "https://api-edge.cognitive.microsofttranslator.com/translate"
+        params = {'api-version': '3.0', 'from': 'en', 'to': 'ru'}
+        headers = {
+            'User-Agent': UA,
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ',
+        }
+        body = [{'Text': text}]
+        r = requests.post(url, params=params, headers=headers,
+                          json=body, timeout=15)
+        if r.status_code == 200:
+            data = r.json()
+            if data and data[0].get('translations'):
+                result = data[0]['translations'][0].get('text', '')
+                if result and result.strip():
+                    if force_ru:
+                        return result
+                    elif re.search('[а-яА-Я]', result):
+                        return result
+    except Exception as e:
+        logger.warning(f"Bing ошибка: {e}")
+    return None
+
+
+def translate_deepl_free(text: str, force_ru: bool = False) -> str:
+    if len(text) > 1500:
+        return None
+    try:
+        url = "https://oneshot-free.www.deepl.com/v1/translate"
+        headers = {
+            'User-Agent': UA,
+            'Content-Type': 'application/json',
+            'Authorization': 'None',
+        }
+        body = {
+            'text': [text],
+            'target_lang': 'ru',
+            'source_lang': 'en',
+            'usage_type': 'translate',
+        }
+        r = requests.post(url, headers=headers, json=body, timeout=15)
+        if r.status_code == 200:
+            data = r.json()
+            translations = data.get('translations', [])
+            if translations and translations[0].get('text'):
+                result = translations[0]['text']
+                if result and result.strip():
+                    if force_ru:
+                        return result
+                    elif re.search('[а-яА-Я]', result):
+                        return result
+    except Exception as e:
+        logger.warning(f"DeepL-free ошибка: {e}")
+    return None
+
+
+def translate_reverso(text: str, force_ru: bool = False) -> str:
+    try:
+        url = "https://api.reverso.net/translate/v1/translation"
+        headers = {
+            'User-Agent': UA,
+            'Content-Type': 'application/json',
+            'Origin': 'https://www.reverso.net',
+            'Referer': 'https://www.reverso.net/',
+        }
+        body = {
+            'input': text,
+            'from': 'eng',
+            'to': 'rus',
+            'format': 'text',
+            'options': {
+                'sentenceSplitter': True,
+                'origin': 'translation.web',
+            },
+        }
+        r = requests.post(url, headers=headers, json=body, timeout=15)
+        if r.status_code == 200:
+            data = r.json()
+            result = data.get('translation', [''])[0] if data.get('translation') else ''
+            if result and result.strip():
+                if force_ru:
+                    return result
+                elif re.search('[а-яА-Я]', result):
+                    return result
+    except Exception as e:
+        logger.warning(f"Reverso ошибка: {e}")
     return None
 
 
@@ -847,44 +945,39 @@ def translate_mymemory(text: str, force_ru: bool = False) -> str:
     return None
 
 
-def translate_lingva(text: str, force_ru: bool = False) -> str:
-    try:
-        url = f"https://lingva.ml/api/v1/en/ru/{requests.utils.quote(text)}"
-        response = requests.get(url, timeout=15)
-        if response.status_code == 200:
-            data = response.json()
-            if data and 'translation' in data:
-                result = data['translation']
-                if result and result.strip():
-                    if force_ru:
-                        return result
-                    elif re.search('[а-яА-Я]', result):
-                        return result
-    except Exception as e:
-        logger.warning(f"Lingva ошибка: {e}")
-    return None
-
-
 def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
+    # FIX: цепочка без Lingva и Yandex
     result = translate_google(chunk, force_ru)
     if result:
         return (result, 'Google')
+    result = translate_bing(chunk, force_ru)
+    if result:
+        return (result, 'Bing')
+    result = translate_deepl_free(chunk, force_ru)
+    if result:
+        return (result, 'DeepL-free')
+    result = translate_reverso(chunk, force_ru)
+    if result:
+        return (result, 'Reverso')
     result = translate_mymemory(chunk, force_ru)
     if result:
         return (result, 'MyMemory')
-    result = translate_lingva(chunk, force_ru)
-    if result:
-        return (result, 'Lingva')
     if force_ru:
         result = translate_google(chunk, force_ru=False)
         if result:
             return (result, 'Google(soft)')
+        result = translate_bing(chunk, force_ru=False)
+        if result:
+            return (result, 'Bing(soft)')
+        result = translate_deepl_free(chunk, force_ru=False)
+        if result:
+            return (result, 'DeepL-free(soft)')
+        result = translate_reverso(chunk, force_ru=False)
+        if result:
+            return (result, 'Reverso(soft)')
         result = translate_mymemory(chunk, force_ru=False)
         if result:
             return (result, 'MyMemory(soft)')
-        result = translate_lingva(chunk, force_ru=False)
-        if result:
-            return (result, 'Lingva(soft)')
     return (chunk, None)
 
 
