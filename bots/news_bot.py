@@ -2,8 +2,11 @@
 Telegram News Bot — InfoBrics, Global Research, RT, ZeroHedge → перевод → канал.
 
 FIX-набор:
-  - Одна статья = ОДНА публикация (с досылкой остатка, если не влезает в caption).
-  - Приоритет картинок: og:image → article img → RSS → (опц.) заглушка.
+  - Одна статья = ОДНА публикация (без досылки остатка).
+  - Картинка обязательна: fallback-заглушка, если ничего не нашли.
+  - Текст обрезается до заключительного знака препинания с учётом абзацев,
+    открытых скобок и кавычек (без разрыва слов и предложений).
+  - Приоритет картинок: og:image → article img → RSS → заглушка.
   - fetch_image_with_fallback возвращает None при провале.
   - Проверка реальных размеров картинки (мин. 200×120).
   - truncate_at_sentence: перелёт ≤ 200 символов.
@@ -35,8 +38,10 @@ FIX-набор:
   - FIX: Цепочка переводчиков: Google(at) → Bing → DeepL-free → MyMemory → Argos.
   - FIX: Мягкий фолбэк для force_ru — повторный проход по всем переводчикам с force_ru=False.
   - FIX: MAX_TRANSLATE_INPUT = 8000 (переводим полный текст RT/ZeroHedge).
-  - FIX: Досылка остатка после caption/сообщения, если текст не влез в лимит Telegram.
-  - FIX: _split_for_message — разбиение остатка на сообщения ≤ MAX_MESSAGE.
+  - FIX: Убрана досылка остатка: одна статья = одно сообщение.
+  - FIX: Текст обрезается до заключительного знака препинания (с учётом абзацев,
+         открытых скобок и кавычек); без разрыва слов и предложений.
+  - FIX: Если картинки нет — используем fallback-заглушку (USE_FALLBACK_IMAGE=1).
 """
 import os
 import re
@@ -127,7 +132,6 @@ META_FILE = os.environ.get('META_FILE', 'posts_meta.json')
 REQUEST_TIMEOUT = int(os.environ.get('REQUEST_TIMEOUT', '20'))
 MAX_CAPTION = 1024
 MAX_MESSAGE = 4096
-# FIX: поднято с 2500 до 8000 — переводим полный текст RT/ZeroHedge
 MAX_TRANSLATE_INPUT = int(os.environ.get('MAX_TRANSLATE_INPUT', '8000'))
 MAX_POSTS_PER_DAY = int(os.environ.get('MAX_POSTS_PER_DAY', '10'))
 
@@ -148,7 +152,6 @@ TIMEZONE_OFFSET = int(os.environ.get('TIMEZONE_OFFSET', '0'))
 TEST_MODE = os.environ.get('TEST_MODE', '').lower() in ('1', 'true', 'yes')
 
 TRANSLATE_CHUNK_SIZE = 4500
-# FIX: размер фрагмента для RT/ZeroHedge (MyMemory 500, Bing 1000, DeepL 1500)
 SMALL_TRANSLATE_CHUNK = 450
 IS_MANUAL_RUN = os.environ.get('MANUAL_RUN', '').lower() in ('1', 'true', 'yes')
 
@@ -157,7 +160,7 @@ FALLBACK_IMAGE_URL = os.environ.get(
     'https://upload.wikimedia.org/wikipedia/commons/thumb/8/82/'
     'Telegram_logo.svg/240px-Telegram_logo.svg.png'
 )
-USE_FALLBACK_IMAGE = os.environ.get('USE_FALLBACK_IMAGE', '').lower() in ('1', 'true', 'yes')
+USE_FALLBACK_IMAGE = os.environ.get('USE_FALLBACK_IMAGE', '1').lower() in ('1', 'true', 'yes')
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36')
@@ -205,26 +208,60 @@ def get_local_time() -> datetime:
 
 
 def truncate_at_sentence(text: str, max_len: int) -> str:
+    """Обрезает текст до заключительного знака препинания с учётом абзацев,
+    открытых скобок и кавычек. Не разрывает слова и предложения."""
     if not text:
         return ""
     if len(text) <= max_len:
         return text
+
+    # Ищем последний . ! ? в пределах max_len (с запасом 200)
+    best_end = -1
     for punct in ['.', '!', '?']:
-        m = re.search(re.escape(punct) + r'(?=\s|$)', text[max_len:])
-        if m:
-            end_pos = max_len + m.end()
-            if end_pos <= max_len + 200:
-                return text[:end_pos].strip()
-            break
-    cut = text[:max_len]
-    last_space = cut.rfind(' ')
-    if last_space > max_len * 0.6:
-        cut = cut[:last_space]
-    return cut.rstrip(' ,.;:') + '…'
+        for m in re.finditer(re.escape(punct) + r'(?=\s|$)', text[:max_len + 200]):
+            if m.end() <= max_len + 200:
+                best_end = max(best_end, m.end())
+
+    if best_end > max_len * 0.5:
+        cut = text[:best_end].strip()
+    else:
+        cut = text[:max_len]
+        last_space = cut.rfind(' ')
+        if last_space > max_len * 0.6:
+            cut = cut[:last_space]
+        cut = cut.rstrip(' ,.;:') + '…'
+
+    # Балансируем скобки и кавычки
+    pairs = [('«', '»'), ('(', ')'), ('[', ']'), ('{', '}'), ('"', '"')]
+    for op, cl in pairs:
+        if op == cl:
+            # Для одинаковых кавычек проверяем чётность
+            if cut.count(op) % 2 != 0:
+                cut += cl
+        else:
+            diff = cut.count(op) - cut.count(cl)
+            if diff > 0:
+                cut += cl * diff
+            elif diff < 0:
+                for _ in range(-diff):
+                    idx = cut.rfind(cl)
+                    if idx >= 0:
+                        cut = cut[:idx] + cut[idx + 1:]
+
+    # Убираем незакрытые абзацы (последний абзац, если он оборван)
+    if '\n\n' in cut:
+        last_para = cut.split('\n\n')[-1].strip()
+        if last_para and not re.search(r'[.!?…»")\]]$', last_para):
+            parts = cut.split('\n\n')
+            if len(parts) > 1:
+                cut = '\n\n'.join(parts[:-1]).strip()
+
+    return cut.strip()
 
 
 def _split_for_message(text: str, max_len: int) -> list:
-    """FIX: разбиение остатка на сообщения ≤ max_len."""
+    """Разбиение текста на сообщения ≤ max_len (не используется для публикации,
+    оставлено для совместимости)."""
     if not text:
         return []
     text = text.strip()
@@ -300,6 +337,9 @@ def balance_brackets(text: str) -> str:
                 idx = text.rfind(cl)
                 if idx >= 0:
                     text = text[:idx] + text[idx + 1:]
+    # Балансируем одинаковые кавычки
+    if text.count('"') % 2 != 0:
+        text += '"'
     return text
 
 
@@ -333,24 +373,9 @@ def _split_for_caption(content: str, available: int) -> tuple:
     if len(content) <= available:
         return (content, "")
 
-    cut_pos = -1
-    for punct in ['.', '!', '?']:
-        for m in re.finditer(re.escape(punct) + r'(?=\s|$)', content[:available + 1]):
-            if m.end() > cut_pos:
-                cut_pos = m.end()
-
-    if cut_pos > available * 0.5:
-        caption_part = content[:cut_pos].strip()
-        remaining = content[cut_pos:].strip()
-        return (caption_part, remaining)
-
-    cut = content[:available]
-    last_space = cut.rfind(' ')
-    if last_space > available * 0.6:
-        cut = cut[:last_space]
-    caption_part = cut.rstrip(' ,.;:')
-    remaining = content[len(caption_part):].strip()
-    return (caption_part, remaining)
+    cut = truncate_at_sentence(content, available)
+    remaining = content[len(cut):].strip()
+    return (cut, remaining)
 
 
 def fetch_url(url: str, timeout: int = None, source_name: str = ''):
@@ -884,7 +909,6 @@ def _is_meaningful_translation(original: str, translated: str) -> bool:
 def translate_google(text: str, force_ru: bool = False) -> str:
     try:
         url = "https://translate.googleapis.com/translate_a/single"
-        # FIX: client=gtx заблокирован (429), используем client=at
         params = {'client': 'at', 'sl': 'en', 'tl': 'ru', 'dt': 't', 'q': text}
         response = requests.get(url, params=params, timeout=15)
         if response.status_code == 200:
@@ -902,8 +926,6 @@ def translate_google(text: str, force_ru: bool = False) -> str:
 
 
 def translate_bing(text: str, force_ru: bool = False) -> str:
-    # FIX: старый api-edge.cognitive.microsofttranslator.com отключён.
-    # Используем edge.microsoft.com/translate/translatetext (без Authorization).
     if len(text) > 1000:
         return None
     try:
@@ -913,7 +935,7 @@ def translate_bing(text: str, force_ru: bool = False) -> str:
             'User-Agent': UA,
             'Content-Type': 'application/json',
         }
-        body = [text]  # массив строк, не массив объектов
+        body = [text]
         r = requests.post(url, params=params, headers=headers,
                           json=body, timeout=15)
         if r.status_code == 200:
@@ -984,7 +1006,6 @@ def translate_mymemory(text: str, force_ru: bool = False) -> str:
 
 
 def translate_argos(text: str, force_ru: bool = False) -> str:
-    """FIX: офлайн-перевод через Argos Translate (без квот)."""
     if not _HAS_ARGOS:
         return None
     if not _ensure_argos_ready():
@@ -1002,7 +1023,6 @@ def translate_argos(text: str, force_ru: bool = False) -> str:
 
 
 def translate_chunk(chunk: str, force_ru: bool = False) -> tuple:
-    # FIX: цепочка без Lingva и Reverso; Bing исправлен; добавлен Argos
     result = translate_google(chunk, force_ru)
     if result:
         return (result, 'Google')
@@ -1558,7 +1578,6 @@ class NewsBot:
 
             needs_force = source_name in ('RT', 'ZeroHedge')
             needs_force_ru = (source_name == 'RT')
-            # FIX: для RT/ZeroHedge — принудительно мелкие фрагменты
             needs_small_chunks = source_name in ('RT', 'ZeroHedge')
 
             title_ru = await loop.run_in_executor(
@@ -1630,8 +1649,13 @@ class NewsBot:
                     logger.info(f"  ✅ image OK: {cand[:60]}")
                     break
 
-            if not img_bytes and USE_FALLBACK_IMAGE:
+            # FIX: картинка обязательна — если ничего не нашли, ставим заглушку
+            if not img_bytes:
                 img_bytes = fetch_fallback_image()
+                if img_bytes:
+                    logger.info("🖼️ Использована fallback-заглушка")
+                else:
+                    logger.warning("⚠️ Не удалось получить даже заглушку")
 
             if img_bytes:
                 available = MAX_CAPTION - len(title_clean) - 20
@@ -1639,7 +1663,7 @@ class NewsBot:
                     logger.warning("⚠️ caption не влезает, публикуем текстом")
                     img_bytes = None
                 else:
-                    body_for_caption, remaining = _split_for_caption(content_ru, available)
+                    body_for_caption, _remaining = _split_for_caption(content_ru, available)
                     body_escaped = html_module.escape(body_for_caption, quote=False)
                     caption = f"<b>{title_escaped}</b>\n\n{body_escaped}".strip()
 
@@ -1650,25 +1674,6 @@ class NewsBot:
                         )
                         logger.info(f"✅ Опубликовано С ФОТО (caption "
                                     f"{len(body_for_caption)}ch)")
-                        # FIX: досылка остатка, если не влез в caption
-                        if remaining and remaining.strip():
-                            for chunk in _split_for_message(remaining, MAX_MESSAGE - 100):
-                                chunk_escaped = html_module.escape(chunk, quote=False)
-                                try:
-                                    await self.bot.send_message(
-                                        chat_id=CHANNEL_ID,
-                                        text=chunk_escaped,
-                                        parse_mode='HTML',
-                                        disable_web_page_preview=True,
-                                    )
-                                except TelegramError:
-                                    await self.bot.send_message(
-                                        chat_id=CHANNEL_ID,
-                                        text=chunk[:MAX_MESSAGE],
-                                        parse_mode=None,
-                                        disable_web_page_preview=True,
-                                    )
-                            logger.info(f"✅ Дослан остаток: {len(remaining)}ch")
                         self._mark_sent(url, title_en, content_en)
                         self._log_post(url, title_en)
                         return
@@ -1681,14 +1686,6 @@ class NewsBot:
                                 caption=plain_caption, parse_mode=None,
                             )
                             logger.info("✅ Опубликовано С ФОТО (plain)")
-                            if remaining and remaining.strip():
-                                for chunk in _split_for_message(remaining, MAX_MESSAGE - 100):
-                                    await self.bot.send_message(
-                                        chat_id=CHANNEL_ID,
-                                        text=chunk[:MAX_MESSAGE],
-                                        parse_mode=None,
-                                        disable_web_page_preview=True,
-                                    )
                             self._mark_sent(url, title_en, content_en)
                             self._log_post(url, title_en)
                             return
@@ -1703,7 +1700,6 @@ class NewsBot:
             if not body_truncated:
                 body_truncated = content_ru[:available]
             body_truncated = balance_brackets(body_truncated)
-            remaining = content_ru[len(body_truncated):].strip()
             body_escaped = html_module.escape(body_truncated, quote=False)
             text_message = f"<b>{title_escaped}</b>\n\n{body_escaped}".strip()
 
@@ -1713,25 +1709,6 @@ class NewsBot:
                     parse_mode='HTML', disable_web_page_preview=False,
                 )
                 logger.info("✅ Опубликовано ТЕКСТОМ")
-                # FIX: досылка остатка
-                if remaining and remaining.strip():
-                    for chunk in _split_for_message(remaining, MAX_MESSAGE - 100):
-                        chunk_escaped = html_module.escape(chunk, quote=False)
-                        try:
-                            await self.bot.send_message(
-                                chat_id=CHANNEL_ID,
-                                text=chunk_escaped,
-                                parse_mode='HTML',
-                                disable_web_page_preview=True,
-                            )
-                        except TelegramError:
-                            await self.bot.send_message(
-                                chat_id=CHANNEL_ID,
-                                text=chunk[:MAX_MESSAGE],
-                                parse_mode=None,
-                                disable_web_page_preview=True,
-                            )
-                    logger.info(f"✅ Дослан остаток: {len(remaining)}ch")
                 self._mark_sent(url, title_en, content_en)
                 self._log_post(url, title_en)
             except TelegramError as e:
