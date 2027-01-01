@@ -4,12 +4,12 @@ Telegram News Bot — InfoBrics, Global Research, RT, ZeroHedge → перево
 FIX-набор:
   - Одна статья = ОДНА публикация (без досылки остатка).
   - Картинка обязательна: fallback-заглушка, если ничего не нашли.
-  - Текст обрезается до заключительного знака препинания с учётом абзацев,
-    открытых скобок и кавычек (без разрыва слов и предложений).
+  - Текст обрезается до последнего законченного предложения (с учётом абзацев,
+    открытых скобок и кавычек); без разрыва слов и предложений.
   - Приоритет картинок: og:image → article img → RSS → заглушка.
   - fetch_image_with_fallback возвращает None при провале.
   - Проверка реальных размеров картинки (мин. 200×120).
-  - truncate_at_sentence: перелёт ≤ 200 символов.
+  - truncate_at_sentence: последний законченный знак препинания строго внутри max_len.
   - _split_for_caption: ("", content) при available <= 0.
   - is_bad_image_url не срабатывает на домены вида blog.example.com.
   - STATE_FILE/META_FILE совпадают с тем, что коммитит workflow.
@@ -39,8 +39,7 @@ FIX-набор:
   - FIX: Мягкий фолбэк для force_ru — повторный проход по всем переводчикам с force_ru=False.
   - FIX: MAX_TRANSLATE_INPUT = 8000 (переводим полный текст RT/ZeroHedge).
   - FIX: Убрана досылка остатка: одна статья = одно сообщение.
-  - FIX: Текст обрезается до заключительного знака препинания (с учётом абзацев,
-         открытых скобок и кавычек); без разрыва слов и предложений.
+  - FIX: Текст обрезается до последнего законченного предложения строго внутри max_len.
   - FIX: Если картинки нет — используем fallback-заглушку (USE_FALLBACK_IMAGE=1).
 """
 import os
@@ -63,7 +62,6 @@ from bs4 import BeautifulSoup
 from telegram import Bot
 from telegram.error import TelegramError
 
-# FIX: curl_cffi только для Global Research (обход Cloudflare TLS-фингерпринта)
 try:
     from curl_cffi import requests as curl_requests
     _HAS_CURL_CFFI = True
@@ -77,7 +75,6 @@ try:
 except ImportError:
     _HAS_PIL = False
 
-# FIX: Argos Translate (офлайн-перевод, без квот) как последний резерв
 try:
     import argostranslate.package
     import argostranslate.translate
@@ -90,7 +87,6 @@ _ARGOS_READY = False
 
 
 def _ensure_argos_ready():
-    """Ленивая установка модели en→ru для Argos Translate."""
     global _ARGOS_READY
     if _ARGOS_READY or not _HAS_ARGOS:
         return _ARGOS_READY
@@ -208,51 +204,51 @@ def get_local_time() -> datetime:
 
 
 def truncate_at_sentence(text: str, max_len: int) -> str:
-    """Обрезает текст до заключительного знака препинания с учётом абзацев,
-    открытых скобок и кавычек. Не разрывает слова и предложения."""
+    """Обрезает текст до последнего законченного предложения строго внутри max_len.
+    Учитывает закрывающие кавычки/скобки после знака препинания.
+    Не разрывает слова и предложения; не добавляет «…» к законченному тексту."""
     if not text:
         return ""
     if len(text) <= max_len:
         return text
 
-    # Ищем последний . ! ? в пределах max_len (с запасом 200)
+    # Ищем последний знак конца предложения строго внутри max_len
+    # (не включая символы после него, кроме закрывающих кавычек/скобок)
+    end_punct = re.compile(r'[.!?…](?:[»"\')\]]+)?(?=\s|$)')
     best_end = -1
-    for punct in ['.', '!', '?']:
-        for m in re.finditer(re.escape(punct) + r'(?=\s|$)', text[:max_len + 200]):
-            if m.end() <= max_len + 200:
-                best_end = max(best_end, m.end())
+    for m in end_punct.finditer(text, 0, max_len):
+        best_end = m.end()
 
-    if best_end > max_len * 0.5:
+    if best_end > 0:
         cut = text[:best_end].strip()
     else:
+        # Нет законченного предложения внутри max_len — режем по последнему пробелу,
+        # но без добавления «…» (чтобы не ломать слово)
         cut = text[:max_len]
         last_space = cut.rfind(' ')
-        if last_space > max_len * 0.6:
+        if last_space > max_len * 0.5:
             cut = cut[:last_space]
-        cut = cut.rstrip(' ,.;:') + '…'
+        cut = cut.rstrip(' ,.;:')
 
     # Балансируем скобки и кавычки
-    pairs = [('«', '»'), ('(', ')'), ('[', ']'), ('{', '}'), ('"', '"')]
+    pairs = [('«', '»'), ('(', ')'), ('[', ']'), ('{', '}')]
     for op, cl in pairs:
-        if op == cl:
-            # Для одинаковых кавычек проверяем чётность
-            if cut.count(op) % 2 != 0:
-                cut += cl
-        else:
-            diff = cut.count(op) - cut.count(cl)
-            if diff > 0:
-                cut += cl * diff
-            elif diff < 0:
-                for _ in range(-diff):
-                    idx = cut.rfind(cl)
-                    if idx >= 0:
-                        cut = cut[:idx] + cut[idx + 1:]
+        diff = cut.count(op) - cut.count(cl)
+        if diff > 0:
+            cut += cl * diff
+        elif diff < 0:
+            for _ in range(-diff):
+                idx = cut.rfind(cl)
+                if idx >= 0:
+                    cut = cut[:idx] + cut[idx + 1:]
+    if cut.count('"') % 2 != 0:
+        cut += '"'
 
-    # Убираем незакрытые абзацы (последний абзац, если он оборван)
+    # Убираем оборванный последний абзац, если он не заканчивается знаком
     if '\n\n' in cut:
-        last_para = cut.split('\n\n')[-1].strip()
+        parts = cut.split('\n\n')
+        last_para = parts[-1].strip()
         if last_para and not re.search(r'[.!?…»")\]]$', last_para):
-            parts = cut.split('\n\n')
             if len(parts) > 1:
                 cut = '\n\n'.join(parts[:-1]).strip()
 
@@ -260,8 +256,6 @@ def truncate_at_sentence(text: str, max_len: int) -> str:
 
 
 def _split_for_message(text: str, max_len: int) -> list:
-    """Разбиение текста на сообщения ≤ max_len (не используется для публикации,
-    оставлено для совместимости)."""
     if not text:
         return []
     text = text.strip()
@@ -337,7 +331,6 @@ def balance_brackets(text: str) -> str:
                 idx = text.rfind(cl)
                 if idx >= 0:
                     text = text[:idx] + text[idx + 1:]
-    # Балансируем одинаковые кавычки
     if text.count('"') % 2 != 0:
         text += '"'
     return text
@@ -900,7 +893,6 @@ def is_bad_title(title: str) -> bool:
 
 # ========== ПЕРЕВОДЧИКИ ==========
 def _is_meaningful_translation(original: str, translated: str) -> bool:
-    """Мягкая проверка: перевод непустой."""
     if not translated or not translated.strip():
         return False
     return True
@@ -1649,7 +1641,6 @@ class NewsBot:
                     logger.info(f"  ✅ image OK: {cand[:60]}")
                     break
 
-            # FIX: картинка обязательна — если ничего не нашли, ставим заглушку
             if not img_bytes:
                 img_bytes = fetch_fallback_image()
                 if img_bytes:
